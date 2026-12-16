@@ -25,6 +25,7 @@ MiLibrisReaderSDK is the new miLibris reading SDK (previously called MLPDFReader
     * [Apply your branding to the reader UI](#apply-your-branding-to-the-reader-ui)
     * [Support dark mode](#support-dark-mode)
     * [Integrate with your analytics solution](#integrate-with-your-analytics-solution)
+    * [Send analytics events to the miLibris platform](#send-analytics-events-to-the-milibris-platform)
     * [Provide article sharing functionality](#provide-article-sharing-functionality)
     * [Provide article bookmark functionality](#provide-article-bookmark-functionality)
     * [Customize logging](#customize-logging)
@@ -425,6 +426,194 @@ class MyViewController: UIViewController, ReaderDelegate {
 ```
 
 See the definition of `ReaderDelegate` for a complete list of events.
+
+To also send reading events to the miLibris platform, see [Send analytics events to the miLibris platform](#send-analytics-events-to-the-milibris-platform).
+
+### Send analytics events to the miLibris platform
+
+The miLibris apps send reading events to the miLibris platform, which uses them for its reading statistics. Your app can send the same events by listening to the reader delegate, storing one *stat* per event, and periodically sending the stored stats to the miLibris API (`stats` service, `add_hits` method).
+
+#### Events to listen to
+
+Each event becomes one stat made of up to three tags. `tag1` is the event name. `tag2` is the mid of the issue being opened, as returned by the miLibris API: the reader does not know it, so keep it with the release that you open.
+
+| `tag1` | `ReaderDelegate` method | `tag2` | `tag3` |
+|---|---|---|---|
+| `APP_START_READER` | `didPresentReaderViewController(_:)` | Issue mid | The format of the release, as requested when creating its ticket (for example `x-ml-pdf`) |
+| `READER_READ_PAGE` | `readerViewController(_:didMoveToPageNumbers:)` | Issue mid | The page number, as a JSON **number** (not a string). Send one stat per page: a double page gives two stats |
+| `READER_READ_ARTICLE` | `articleReaderViewController(_:didOpenArticle:)` | Issue mid | `article.articleId` |
+| `READER_OPEN_LINK` | `readerViewController(_:didOpenExternalLinkBoxWithContentURL:)` | Issue mid | `contentURL.absoluteString` |
+| `READER_OPEN_LINK` | `readerViewController(_:didOpenInternalLinkBoxWithPageNumber:)` | Issue mid | `"milibris://reader/leafmode/<pageNumber>"` |
+| `READER_OPEN_SLIDESHOW` | `readerViewController(_:didOpenSlideshowBoxWithAsset:)` | Issue mid | `asset.sourceURL.deletingPathExtension().lastPathComponent` |
+| `READER_OPEN_VIDEO` | `readerViewController(_:didOpenVideoBoxWithURL:)` | Issue mid | `videoURL.lastPathComponent` |
+
+The other delegate methods are not sent to the miLibris platform.
+
+The miLibris apps also send one stat without `tag2` or `tag3` each time the app becomes active (`UIApplication.didBecomeActiveNotification`): `APP_FIRST_START` the first time after install, `APP_START` the other times. These stats are optional.
+
+```swift
+import MiLibrisReaderSDK
+
+class MyViewController: UIViewController, ReaderDelegate {
+
+    let issueMid = "<issue_mid_being_opened>"
+
+    func openReader() {
+        // [...]
+
+        // Set this before presenting the reader
+        reader.delegate = self
+
+        // [...]
+    }
+
+    // MARK: ReaderDelegate
+
+    func didPresentReaderViewController(_ readerViewController: UIViewController) {
+        // statQueue is your own component: it stores the tags with the current date, then sends them in batches
+        statQueue.add(tag1: "APP_START_READER", tag2: issueMid, tag3: .string("x-ml-pdf"))
+    }
+
+    func readerViewController(_ readerViewController: UIViewController, didMoveToPageNumbers pageNumbers: [Int]) {
+        for pageNumber in pageNumbers {
+            statQueue.add(tag1: "READER_READ_PAGE", tag2: issueMid, tag3: .number(pageNumber))
+        }
+    }
+
+    func articleReaderViewController(
+        _ articleReaderViewController: UIViewController, didOpenArticle article: ArticlePreview
+    ) {
+        statQueue.add(tag1: "READER_READ_ARTICLE", tag2: issueMid, tag3: .string(article.articleId))
+    }
+
+    func readerViewController(
+        _ readerViewController: UIViewController, didOpenExternalLinkBoxWithContentURL contentURL: URL
+    ) {
+        statQueue.add(tag1: "READER_OPEN_LINK", tag2: issueMid, tag3: .string(contentURL.absoluteString))
+    }
+
+    func readerViewController(
+        _ readerViewController: UIViewController, didOpenInternalLinkBoxWithPageNumber pageNumber: Int
+    ) {
+        statQueue.add(
+            tag1: "READER_OPEN_LINK", tag2: issueMid, tag3: .string("milibris://reader/leafmode/\(pageNumber)")
+        )
+    }
+
+    func readerViewController(
+        _ readerViewController: UIViewController, didOpenSlideshowBoxWithAsset asset: SlideshowBoxAsset
+    ) {
+        let resourceName = asset.sourceURL.deletingPathExtension().lastPathComponent
+        statQueue.add(tag1: "READER_OPEN_SLIDESHOW", tag2: issueMid, tag3: .string(resourceName))
+    }
+
+    func readerViewController(_ readerViewController: UIViewController, didOpenVideoBoxWithURL videoURL: URL) {
+        statQueue.add(tag1: "READER_OPEN_VIDEO", tag2: issueMid, tag3: .string(videoURL.lastPathComponent))
+    }
+
+}
+```
+
+#### When to send the stats
+
+Do not send one request per event. Like the miLibris apps:
+
+- Store each stat locally with the date of the event, so that no stat is lost if the app is killed.
+- Send the stored stats, oldest first, in batches of at most 50: when the app becomes active, then every 30 seconds while it stays active, and when the app resigns active (inside a background task, so that the request can finish).
+- Delete the stats of a batch only once the request for that batch succeeds. If it fails, send them again at the next attempt.
+
+#### Request parameters
+
+Stats are sent with a JSON-RPC 2.0 `POST` request to `https://api.milibris.com/4.0/stats`, with the header `Content-Type: application/json` and the method `add_hits`. The following fields go in the `params` object and apply to the whole batch:
+
+| Field | Type | Required | Value |
+|---|---|---|---|
+| `point_of_sale` | string | yes | Your point of sale mid |
+| `auth.basic_auth` | string | yes | Your basic auth |
+| `auth.business` | string | yes | Your business mid if miLibris gave you one, otherwise your point of sale mid |
+| `device_id` | string | yes | A stable identifier of the device, for example `UIDevice.current.identifierForVendor?.uuidString` generated once and then persisted |
+| `app_id` | string | no | `Bundle.main.bundleIdentifier` |
+| `app_name` | string | no | `CFBundleName` from your *Info.plist* |
+| `app_version` | string | no | `CFBundleShortVersionString` from your *Info.plist* |
+| `device_model` | string | no | `UIDevice.current.model` (for example `iPhone` or `iPad`) |
+| `device_system` | string | no | `"\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"` (for example `iOS 26.2`) |
+| `member_id` | string | no | The mid of the signed-in member, as returned by the miLibris API. Only send it if the user gave their consent to analytics |
+| `tags` | array | yes | The stats of the batch, at most 50 |
+
+Each element of `tags` is one stat:
+
+| Field | Type | Required | Value |
+|---|---|---|---|
+| `tag1` | string | yes | The event name |
+| `tag2` | string | no | The issue mid (absent for `APP_START` and `APP_FIRST_START`) |
+| `tag3` | string or number | no | The event detail: a number for `READER_READ_PAGE`, a string otherwise |
+| `time` | string | yes | The date of the event (not the date of the request), in UTC |
+
+Leave out the fields that have no value instead of sending `null`.
+
+Format `time` with the pattern `yyyy-MM-dd'T'HH:mm:ss'T'`, in UTC with the `en_US_POSIX` locale. Note the literal `T` at the end, for example `2026-12-16T09:41:07T`:
+
+```swift
+let formatter = DateFormatter()
+formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'T'"
+formatter.locale = Locale(identifier: "en_US_POSIX")
+formatter.timeZone = TimeZone(secondsFromGMT: 0)
+```
+
+#### Sample request
+
+A batch with an opening of the reader, a double page and an article:
+
+```bash
+curl -X POST 'https://api.milibris.com/4.0/stats' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "add_hits",
+    "params": {
+      "point_of_sale": "<your_point_of_sale_mid>",
+      "auth": {
+        "basic_auth": "<your_basic_auth>",
+        "business": "<your_business_mid>"
+      },
+      "device_id": "6A1F2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D",
+      "app_id": "com.example.myapp",
+      "app_name": "MyApp",
+      "app_version": "3.2.0",
+      "device_model": "iPhone",
+      "device_system": "iOS 26.2",
+      "tags": [
+        {
+          "tag1": "APP_START_READER",
+          "tag2": "<issue_mid_being_opened>",
+          "tag3": "x-ml-pdf",
+          "time": "2026-12-16T09:41:07T"
+        },
+        {
+          "tag1": "READER_READ_PAGE",
+          "tag2": "<issue_mid_being_opened>",
+          "tag3": 2,
+          "time": "2026-12-16T09:41:12T"
+        },
+        {
+          "tag1": "READER_READ_PAGE",
+          "tag2": "<issue_mid_being_opened>",
+          "tag3": 3,
+          "time": "2026-12-16T09:41:12T"
+        },
+        {
+          "tag1": "READER_READ_ARTICLE",
+          "tag2": "<issue_mid_being_opened>",
+          "tag3": "<article_id>",
+          "time": "2026-12-16T09:42:30T"
+        }
+      ]
+    }
+  }'
+```
+
+The API answers with a JSON-RPC response. The batch is sent when the HTTP status is 2xx and the response has a `result` and no `error`. Otherwise, keep the stats and try again later.
 
 ### Provide article sharing functionality
 
